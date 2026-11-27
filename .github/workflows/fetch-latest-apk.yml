@@ -33,9 +33,11 @@ jobs:
         run: |
           set -euo pipefail
           etag=""; tag=""; md5=""
-          if gh release view latest --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            tag=$(gh release view latest --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName)
-            body=$(gh release view latest --repo "$GITHUB_REPOSITORY" --json body -q .body)
+          # 注意：gh release view latest 在某些 gh 版本/情境下解析不了 "latest" 別名（實測拿不到），
+          # 改用 REST /releases/latest 才穩定。
+          if json=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" 2>/dev/null); then
+            tag=$(printf '%s' "$json" | jq -r .tag_name)
+            body=$(printf '%s' "$json" | jq -r .body)
             etag=$(printf '%s' "$body" | grep -oE 'ETag: .*' | head -1 | sed 's/^ETag: //' || true)
             md5=$(printf '%s' "$body" | grep -oE 'MD5: .*' | head -1 | sed 's/^MD5: //' || true)
           fi
