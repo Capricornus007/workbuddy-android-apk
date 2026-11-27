@@ -1,0 +1,139 @@
+name: Fetch WorkBuddy Android APK
+
+# 自動抓取 WorkBuddy「國際版」Android APK（官方國際版官網 workbuddy.ai/app-download/ 提供的直鏈），
+# 發布到你帳號下的 release，讓 releases/latest 始終指向最新抓到的版本。
+#
+# 直流：https://download.codebuddy.cn/web/workbuddy/workbuddy-ai-latest.apk
+# 注意：這是國際版檔名（帶 -ai）；國內版是 workbuddy-latest.apk（完全不同的檔案），別混用。
+on:
+  schedule:
+    - cron: '17 */6 * * *'   # 每 6 小時檢查一次
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: workbuddy-android-apk-fetch
+  cancel-in-progress: false
+
+env:
+  APK_URL: https://download.codebuddy.cn/web/workbuddy/workbuddy-ai-latest.apk
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 取得目前 latest release 的 ETag / tag / 雜湊
+        id: prev
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          etag=""; tag=""; md5=""
+          if gh release view latest --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            tag=$(gh release view latest --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName)
+            body=$(gh release view latest --repo "$GITHUB_REPOSITORY" --json body -q .body)
+            etag=$(printf '%s' "$body" | grep -oE 'ETag: .*' | head -1 | sed 's/^ETag: //' || true)
+            md5=$(printf '%s' "$body" | grep -oE 'MD5: .*' | head -1 | sed 's/^MD5: //' || true)
+          fi
+          echo "etag=$etag" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "md5=$md5" >> "$GITHUB_OUTPUT"
+          echo "previous: tag=${tag:-<none>} etag=${etag:-<none>}"
+
+      - name: HEAD 檢查是否更新
+        id: check
+        env:
+          PREV_ETAG: ${{ steps.prev.outputs.etag }}
+          PREV_MD5: ${{ steps.prev.outputs.md5 }}
+        run: |
+          set -euo pipefail
+          headers=$(curl -sSIL --max-time 60 "$APK_URL")
+          etag=$(printf '%s' "$headers" | grep -i '^etag:' | tail -1 | sed 's/^[Ee][Tt][Aa][Gg]: *//' | tr -d '\r')
+          size=$(printf '%s' "$headers" | grep -i '^content-length:' | tail -1 | sed 's/^[Cc]ontent-[Ll]ength: *//' | tr -d '\r')
+          modified=$(printf '%s' "$headers" | grep -i '^last-modified:' | tail -1 | sed 's/^[Ll]ast-[Mm]odified: *//' | tr -d '\r')
+          echo "etag=$etag" >> "$GITHUB_OUTPUT"
+          echo "size=$size" >> "$GITHUB_OUTPUT"
+          echo "modified=$modified" >> "$GITHUB_OUTPUT"
+          if [ -z "$etag" ]; then
+            echo "::error::抓不到 ETag，無法判斷更新"; exit 1
+          fi
+          if [ -n "$PREV_ETAG" ] && [ "$etag" = "$PREV_ETAG" ]; then
+            echo "updated=false" >> "$GITHUB_OUTPUT"
+            echo "ETag 未變（$etag），略過下載。"
+          else
+            echo "updated=true" >> "$GITHUB_OUTPUT"
+            echo "ETag 改變（${PREV_ETAG:-<none>} → $etag），準備下載。"
+          fi
+
+      - name: 下載 APK
+        if: steps.check.outputs.updated == 'true'
+        run: |
+          set -euo pipefail
+          curl -fSL --retry 3 --max-time 900 "$APK_URL" -o workbuddy-ai-latest.apk
+          echo "downloaded: $(stat -c%s workbuddy-ai-latest.apk) bytes"
+          file workbuddy-ai-latest.apk
+
+      - name: 提取版本 / 計算雜湊
+        if: steps.check.outputs.updated == 'true'
+        id: meta
+        run: |
+          set -euo pipefail
+          meta=$(python3 scripts/apk_meta.py workbuddy-ai-latest.apk)
+          echo "$meta"
+          echo "meta_json=$meta" >> "$GITHUB_OUTPUT"
+          echo "version=$(printf '%s' "$meta" | python3 -c 'import sys,json; print(json.load(sys.stdin)["versionName"])')" >> "$GITHUB_OUTPUT"
+          echo "version_code=$(printf '%s' "$meta" | python3 -c 'import sys,json; print(json.load(sys.stdin)["versionCode"])')" >> "$GITHUB_OUTPUT"
+          echo "pkg=$(printf '%s' "$meta" | python3 -c 'import sys,json; print(json.load(sys.stdin)["package"])')" >> "$GITHUB_OUTPUT"
+          echo "md5=$(md5sum workbuddy-ai-latest.apk | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(sha256sum workbuddy-ai-latest.apk | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - name: 發布 / 更新 latest release
+        if: steps.check.outputs.updated == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ETAG: ${{ steps.check.outputs.etag }}
+          SIZE: ${{ steps.check.outputs.size }}
+          MODIFIED: ${{ steps.check.outputs.modified }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+          PKG: ${{ steps.meta.outputs.pkg }}
+          MD5: ${{ steps.meta.outputs.md5 }}
+          SHA256: ${{ steps.meta.outputs.sha256 }}
+          PREV_TAG: ${{ steps.prev.outputs.tag }}
+          PREV_MD5: ${{ steps.prev.outputs.md5 }}
+        run: |
+          set -euo pipefail
+          new_tag="v${VERSION}"
+          body=$(cat <<EOF
+          ## WorkBuddy Android（國際版）
+
+          - 版本：${VERSION} (versionCode ${VERSION_CODE})
+          - 包名：\`${PKG}\`
+          - 來源：${APK_URL}
+          - 抓取時間：$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+          - 伺服器 Last-Modified：${MODIFIED}
+          - 檔案大小：${SIZE} bytes
+          - ETag: ${ETAG}
+          - MD5: ${MD5}
+          - SHA256: ${SHA256}
+
+          本 release 由 workflow 自動發布，releases/latest 會指向最新的穩定版本。
+          EOF
+          )
+          # 新版本或同版本但內容變了（例如官方重新簽名）→ 刪掉舊 release/tag 再發，確保 latest 正確
+          if [ -n "$PREV_TAG" ] && [ "$PREV_TAG" = "$new_tag" ] && [ "$PREV_MD5" = "$MD5" ]; then
+            echo "同版本且內容相同，略過發布。"; exit 0
+          fi
+          if gh release view "$new_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "刪除既有 release/tag $new_tag（內容已變）"
+            gh release delete "$new_tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+          fi
+          gh release create "$new_tag" workbuddy-ai-latest.apk \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "WorkBuddy Android ${VERSION} (${VERSION_CODE})" \
+            --notes "$body"
+          echo "已發布 $new_tag → releases/latest"
